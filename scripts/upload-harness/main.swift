@@ -183,6 +183,7 @@ actor Checkpoints {
         try store.delete(changed.job.command.id)
         let afterClear = try store.load()
         check("cleared history checkpoint is gone after restart", afterClear[changed.job.command.id] == nil)
+        try await parallelUploadChecks(directory: directory)
         print("ALL UPLOAD ENGINE CHECKS PASS")
     }
 }

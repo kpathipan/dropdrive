@@ -5,6 +5,7 @@ import Observation
 @MainActor @Observable
 final class UploadCoordinator {
     static let shared = UploadCoordinator()
+    static let maxConcurrentUploads = 5
     private(set) var jobs: [AutomationJob] = []
     private(set) var storageError: String?
     var selectedFolder: UploadFolder?
@@ -50,7 +51,10 @@ final class UploadCoordinator {
     private func refreshJobs() { jobs = records.values.map(\.job).sorted { $0.updatedAt > $1.updatedAt } }
     var hasActiveJobs: Bool { jobs.contains { !$0.terminal } }
     private func checkpoint(_ record: PrivateUploadRecord) throws {
-        var saved = record; saved.job.updatedAt = .now
+        var saved = record
+        // History sorts by this date; per-chunk bumps would make parallel rows swap places.
+        let previous = records[saved.job.command.id]?.job
+        saved.job.updatedAt = previous?.state == saved.job.state ? previous!.updatedAt : .now
         do { try store.save(saved) }
         catch {
             storageError = "Could not durably save upload progress. Check local disk space and reopen DropDrive; existing checkpoints and files were preserved."
@@ -108,7 +112,19 @@ final class UploadCoordinator {
     }
 
     private func startNext() {
-        guard storageError == nil, tasks.isEmpty, let next = records.values.filter({ $0.job.state == "queued" }).min(by: { $0.job.updatedAt < $1.job.updatedAt }) else { return }
+        while storageError == nil, tasks.count < Self.maxConcurrentUploads, let next = nextQueued() { start(next) }
+    }
+
+    /// Same-name jobs run one after another so Drive's name check sees the first file.
+    private func nextQueued() -> PrivateUploadRecord? {
+        let running = tasks.keys.compactMap { records[$0] }
+        return records.values.filter { record in
+            record.job.state == "queued" && tasks[record.job.command.id] == nil
+                && !running.contains { $0.accountID == record.accountID && $0.effectiveName == record.effectiveName }
+        }.min { $0.job.updatedAt < $1.job.updatedAt }
+    }
+
+    private func start(_ next: PrivateUploadRecord) {
         let id = next.job.command.id
         tasks[id] = Task { @MainActor in
             defer { self.tasks[id] = nil; self.startNext() }
@@ -167,10 +183,11 @@ final class UploadCoordinator {
 
     private func progress(_ id: UUID, bytes: Int64) {
         guard var record = records[id], record.job.state == "uploading" else { return }
-        guard Date.now.timeIntervalSince(lastProgressAt) >= 0.15 || bytes == record.job.upload?.totalBytes else { return }
-        lastProgressAt = .now
         record.job.upload?.bytesUploaded = bytes
-        records[id] = record; refreshJobs() // Progress is transient; chunk ACKs are durable.
+        records[id] = record // Progress is transient; chunk ACKs are durable.
+        // Only the redraw is throttled, so parallel uploads cannot starve each other's progress.
+        guard Date.now.timeIntervalSince(lastProgressAt) >= 0.15 || bytes == record.job.upload?.totalBytes else { return }
+        lastProgressAt = .now; refreshJobs()
     }
 
     func cancel(_ id: UUID) throws -> AutomationJob {

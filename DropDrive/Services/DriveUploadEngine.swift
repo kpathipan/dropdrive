@@ -224,6 +224,9 @@ actor DriveUploadEngine {
         return file
     }
 
+    /// Off the actor: hashing a large file must not stall the other uploads.
+    @concurrent private static func md5(of source: UploadSource) async throws -> String { try source.md5() }
+
     func run(_ initial: PrivateUploadRecord, checkpoint: @escaping Checkpoint, progress: @escaping Progress) async throws -> PrivateUploadRecord {
         var record = initial
         guard let path = record.job.command.sourcePath,
@@ -236,7 +239,7 @@ actor DriveUploadEngine {
         record.job.upload!.totalBytes = source.identity.size
         record.job.state = "hashing"; try await checkpoint(record)
         // The checksum is streamed in bounded memory and never creates a source copy.
-        let md5 = try source.md5()
+        let md5 = try await Self.md5(of: source)
         if let old = record.sourceMD5, old != md5 { throw AutomationFailure("source_changed", "Source content changed. Submit a new job.") }
         record.sourceMD5 = md5
         let selected = try await folder(destination, account: account)

@@ -63,8 +63,10 @@ before changing scopes. Do not widen scopes merely to hide a 403/404.
 The UI and MCP use `UploadCoordinator` → `DriveUploadEngine`. Accepted commands
 and server-generated IDs are written atomically and flushed to app-private
 0700/0600 checkpoints before create/upload side effects. The source is streamed,
-not copied; memory is bounded by 8 MiB chunks and small hashing buffers. One
-upload runs at a time; downloads keep their existing engine/queue.
+not copied; memory is bounded by 8 MiB chunks and small hashing buffers. Up to
+five uploads run at once, except that files with the same name run one after
+another so the collision check stays reliable; downloads keep their existing
+engine/queue.
 
 Session URLs stay in app-private checkpoints outside the MCP spool. Credentials
 stay in the existing per-account Keychain. HTTP redirects are refused; resumable

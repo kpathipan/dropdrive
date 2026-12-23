@@ -5,6 +5,12 @@ All notable changes to DropDrive are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- Mac Uploads: up to five files now upload at the same time instead of one by
+  one; the rest wait in the queue and start as slots free up.
+
 ## [6.27.0] - 2026-11-27
 
 ### Added

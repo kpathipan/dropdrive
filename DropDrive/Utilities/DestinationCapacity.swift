@@ -32,6 +32,15 @@ nonisolated enum DestinationCapacity {
         )
     }
 
+    /// Unknown volumes count as the same one, which only makes a download wait.
+    static func sameVolume(_ a: URL, _ b: URL) -> Bool {
+        func volume(_ url: URL) -> (any NSObjectProtocol)? {
+            (try? url.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier
+        }
+        guard let first = volume(a), let second = volume(b) else { return true }
+        return first.isEqual(second)
+    }
+
     /// Kept pure so the NAS/SMB zero-capacity regression can be tested without
     /// depending on a particular mounted volume.
     static func normalized(important: Int64?, ordinary: Int64?) -> State {

@@ -165,7 +165,7 @@ final class AutomationBridge {
                 update(item, awaitingRestore: model.pendingRestoreQueue?.contains(where: { $0.id == id }) == true)
             }
             guard let job = jobs[id] else { throw AutomationFailure("unknown_job", "No automation job with this ID.") }
-            let progress = model.activeQueueItemID == id ? model.activeProgress : nil
+            let progress = model.activeDownloads[id]
             return AutomationReply(id: command.id, job: job, queuePaused: model.isQueuePaused,
                                    bytesDownloaded: progress?.bytesDownloaded, completedFiles: progress?.completedFiles,
                                    bytesPerSecond: progress?.bytesPerSecond, percentage: progress?.activeDisplayPercentage)

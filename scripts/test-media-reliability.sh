@@ -26,6 +26,7 @@ xcrun swiftc -O -swift-version 5 -enable-bare-slash-regex -default-isolation Mai
   DropDrive/Utilities/TikTokPlayerMedia.swift \
   DropDrive/Utilities/UniqueDestinationNaming.swift \
   DropDrive/Utilities/DestinationCapacity.swift \
+  DropDrive/Utilities/TransferSlots.swift \
   scripts/media-harness/Stubs.swift scripts/media-harness/main.swift \
   -o "$APP/MacOS/MediaHarness"
 "$APP/MacOS/MediaHarness" "$@"

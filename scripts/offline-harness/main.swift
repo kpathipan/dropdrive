@@ -83,6 +83,8 @@ final class Counter: @unchecked Sendable {
     func reset() { lock.lock(); counts = [:]; live = 0; peak = 0; lock.unlock() }
 }
 let counter = Counter()
+let mediaCounter = Counter()
+nonisolated(unsafe) var mediaDelay: TimeInterval = 0
 
 final class DriveStub: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool {
@@ -145,9 +147,15 @@ final class DriveStub: URLProtocol, @unchecked Sendable {
             let body = contents(for: id, size: size)
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
                                            headerFields: ["Content-Length": "\(body.count)"])!
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: body)
-            client?.urlProtocolDidFinishLoading(self)
+            let respond = { [self] in
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            guard mediaDelay > 0 else { return respond() }
+            // Held briefly so overlap is observable.
+            mediaCounter.enter()
+            DispatchQueue.global().asyncAfter(deadline: .now() + mediaDelay) { mediaCounter.leave(); respond() }
             return
         }
 
@@ -702,6 +710,76 @@ let untouched = try await service.download(
     DownloadRequest(driveLink: "x", itemID: bigID, destinationURL: bareDest,
                     resourceKey: nil, resumeID: UUID())) { _ in }
 check("a name with a real extension is left alone", untouched.lastPathComponent, "big.bin")
+
+// MARK: - 9. Several downloads share one file cap
+
+print("--- parallel downloads share the file slots")
+nonisolated final class Tally: @unchecked Sendable {
+    private let lock = NSLock()
+    private var live = 0, highest = 0, order: [String] = []
+    func enter() { lock.lock(); live += 1; highest = max(highest, live); lock.unlock() }
+    func leave() { lock.lock(); live -= 1; lock.unlock() }
+    func finish(_ name: String) { lock.lock(); order.append(name); lock.unlock() }
+    var peak: Int { lock.lock(); defer { lock.unlock() }; return highest }
+    var finished: [String] { lock.lock(); defer { lock.unlock() }; return order }
+}
+mediaDelay = 0.03
+let finishes = Tally()
+try await withThrowingTaskGroup(of: Void.self) { group in
+    for index in 0..<4 {
+        let destination = sandbox.appendingPathComponent("parallel-\(index)")
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        group.addTask {
+            let folder = try await service.download(
+                DownloadRequest(driveLink: "x", itemID: "root", destinationURL: destination,
+                                resourceKey: nil, resumeID: UUID())) { _ in }
+            finishes.finish("folder")
+            let files = descendants(of: folder, skipsHidden: true).filter { $0.pathExtension == "jpg" }
+            guard files.count == expectedFiles - duplicateNameIDs.count, files.allSatisfy({
+                (try? Data(contentsOf: $0)) == contents(for: $0.deletingPathExtension().lastPathComponent, size: fileSize)
+            }) else { throw DriveDownloadError.invalidResponse }
+        }
+    }
+    group.addTask {
+        // Joins once the folders are already busy.
+        try await Task.sleep(for: .seconds(1))
+        _ = try await service.download(
+            DownloadRequest(driveLink: "x", itemID: "solo", destinationURL: sandbox.appendingPathComponent("parallel-0"),
+                            resourceKey: nil, resumeID: UUID())) { _ in }
+        finishes.finish("solo")
+    }
+    try await group.waitForAll()
+}
+mediaDelay = 0
+pass("four folders finish byte-identical side by side", finishes.finished.count == 5)
+check("a single file is not stuck behind the folders", finishes.finished.first ?? "", "solo")
+// Five shared slots, plus the first file each late joiner is always allowed.
+pass("files in flight stay capped", (2...9).contains(mediaCounter.maxConcurrent), "peak \(mediaCounter.maxConcurrent)")
+
+let one = TransferSlots(limit: 1, alwaysAdmitsFirst: false), conversions = Tally()
+await withTaskGroup(of: Void.self) { group in
+    for _ in 0..<6 {
+        group.addTask {
+            try? await one.run(owner: UUID()) {
+                conversions.enter(); try await Task.sleep(for: .milliseconds(10)); conversions.leave()
+            }
+        }
+    }
+}
+check("conversions run one at a time", conversions.peak, 1)
+
+let holder = Task { try await one.run(owner: UUID()) { try await Task.sleep(for: .seconds(30)) } }
+try await Task.sleep(for: .milliseconds(50))
+let queued = Task { try await one.run(owner: UUID()) { conversions.finish("ran") } }
+try await Task.sleep(for: .milliseconds(50))
+queued.cancel()
+let abandoned = await queued.result
+holder.cancel()
+_ = await holder.result
+if case .failure(let error) = abandoned { pass("cancelling a waiting task ends it at once", error is CancellationError) }
+else { pass("cancelling a waiting task ends it at once", false) }
+try await one.run(owner: UUID()) { conversions.finish("next") }
+check("a cancelled holder gives its slot back", conversions.finished, ["next"])
 
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
 // exit() does not unwind top-level defer blocks.

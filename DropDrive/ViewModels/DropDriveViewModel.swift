@@ -105,8 +105,23 @@ final class DropDriveViewModel {
     var linkAnalysisState: LinkAnalysisState = .idle
 
     var queue: [QueueItem] = []
-    var activeQueueItemID: UUID?
-    var activeProgress: DownloadProgress?
+    /// One entry per occupied download slot, including an item waiting out an
+    /// automatic retry.
+    private(set) var activeDownloads: [UUID: DownloadProgress] = [:]
+    /// Everything in flight as one transfer, for the header and menu bar icon.
+    var activeProgress: DownloadProgress? {
+        guard activeDownloads.count > 1 else { return activeDownloads.values.first }
+        var total = DownloadProgress()
+        // A percentage that leaves out a transfer of unknown size would be a false one.
+        let allSized = activeDownloads.values.allSatisfy { $0.totalBytes > 0 }
+        for progress in activeDownloads.values {
+            total.bytesPerSecond += progress.bytesPerSecond
+            guard allSized else { continue }
+            total.bytesDownloaded += progress.bytesDownloaded
+            total.totalBytes += progress.totalBytes
+        }
+        return total
+    }
     var highlightedQueueItemID: UUID?
     var isQueuePaused = false
 
@@ -117,7 +132,7 @@ final class DropDriveViewModel {
     private let downloadService: DownloadServicing
     private let videoDownloadService = VideoDownloadService()
     private let folderSelectionService: FolderSelectionServicing
-    private var downloadTask: Task<Void, Never>?
+    private var downloadTasks: [UUID: Task<Void, Never>] = [:]
     private var analysisTask: Task<Void, Never>?
     /// The background yt-dlp pass that fills in a video card's duration and
     /// size. Held so cancelling an analysis cancels this too — it runs for
@@ -128,7 +143,8 @@ final class DropDriveViewModel {
     /// would rebuild the card underneath it.
     private var isChoosingDestination = false
     private var highlightTask: Task<Void, Never>?
-    private var isPausingActiveItem = false
+    /// What each download being stopped becomes once its task has unwound.
+    private var stopStatus: [UUID: QueueItem.Status] = [:]
     /// Auto-retry on network drops: attempts already made per queue item, and the
     /// backoff before each retry. Cleared on success, pause, cancel, or removal.
     private var autoRetryAttempts: [UUID: Int] = [:]
@@ -174,14 +190,15 @@ final class DropDriveViewModel {
         self.folderSelectionService = folderSelectionService
     }
 
-    var isQueueProcessing: Bool { activeQueueItemID != nil }
+    var isQueueProcessing: Bool { !activeDownloads.isEmpty }
     var isTransferInProgress: Bool { isQueueProcessing || uploads.hasActiveJobs }
 
     /// The confirm card can speak in the action the user will actually see.
     /// Completed/failed history rows do not make a queue; ready, paused,
     /// waiting, or active work does.
     var confirmationStartsImmediately: Bool {
-        guard !isQueueProcessing, !isQueuePaused else { return false }
+        guard !isQueuePaused else { return false }
+        if isQueueProcessing { return activeDownloads.count < DownloadQueuePolicy.maxConcurrentDownloads }
         return !queue.contains { item in
             item.status == .ready || item.status == .downloading
                 || item.status == .paused || item.status == .waiting
@@ -560,8 +577,7 @@ final class DropDriveViewModel {
     }
 
     func startAutomationQueue() {
-        guard !isQueuePaused, !isSigningIn, pendingRestoreQueue == nil,
-              !queue.contains(where: { $0.status == .paused }) else { return }
+        guard !isQueuePaused, !isSigningIn, pendingRestoreQueue == nil else { return }
         processQueueIfNeeded()
     }
 
@@ -1063,6 +1079,7 @@ final class DropDriveViewModel {
         )
         queue.append(item)
         persistQueue()
+        if isQueueProcessing { processQueueIfNeeded() } // A slot may be free.
         return item.id
     }
 
@@ -1163,14 +1180,40 @@ final class DropDriveViewModel {
     }
 
     private func processQueueIfNeeded() {
-        guard activeQueueItemID == nil, !isQueuePaused else { return }
-        // A paused item was already in flight; give it priority over freshly-queued ones.
-        let index = queue.firstIndex(where: { $0.status == .paused }) ?? queue.firstIndex(where: { $0.status == .ready })
-        guard let index else { return }
-        // Each item carries the destination chosen when it was queued; only items
-        // persisted before that field existed fall back to the current selection.
-        guard let destinationURL = queue[index].destinationURL ?? selectedDestinationURL else { return }
-        startDownloading(queue[index], destinationURL: destinationURL)
+        while !isQueuePaused, activeDownloads.count < DownloadQueuePolicy.maxConcurrentDownloads,
+              let item = queue.first(where: { $0.status == .ready && canStart($0) }),
+              let destinationURL = destination(for: item) {
+            startDownloading(item, destinationURL: destinationURL)
+        }
+    }
+
+    /// Each item carries the destination chosen when it was queued; only items
+    /// persisted before that field existed fall back to the current selection.
+    private func destination(for item: QueueItem) -> URL? { item.destinationURL ?? selectedDestinationURL }
+
+    /// An item that has to wait for another one stays queued instead of failing.
+    private func canStart(_ item: QueueItem) -> Bool {
+        guard activeDownloads[item.id] == nil, let destinationURL = destination(for: item) else { return false }
+        let speedLimited = PreferencesStore.shared.bandwidthLimitBytesPerSecond != nil
+        var reserved: Int64 = 0
+        for active in queue where activeDownloads[active.id] != nil {
+            guard let activeURL = destination(for: active) else { continue }
+            if DownloadQueuePolicy.conflicts(active, in: activeURL, item, in: destinationURL, speedLimited: speedLimited) { return false }
+            guard DestinationCapacity.sameVolume(activeURL, destinationURL), let progress = activeDownloads[active.id] else { continue }
+            let total = progress.totalBytes > 0 ? progress.totalBytes : active.analysis.totalBytes ?? 0
+            // At least the headroom, so an active item always counts.
+            reserved += max(DownloadSpaceBudget.reserveBytes, total - progress.bytesDownloaded)
+        }
+        // Bytes the active downloads have yet to write are still reported as free.
+        // On its own the item is judged by startDownloading, which explains a failure.
+        guard reserved > 0, case .available(let free) = DestinationCapacity.inspect(destinationURL) else { return true }
+        return free - reserved >= DownloadSpaceBudget.required(forRemainingBytes: item.analysis.totalBytes ?? 0)
+    }
+
+    private func releaseSlot(_ id: UUID) {
+        activeDownloads[id] = nil
+        downloadTasks[id] = nil
+        stopStatus[id] = nil
     }
 
     private func startDownloading(_ item: QueueItem, destinationURL: URL) {
@@ -1184,7 +1227,7 @@ final class DropDriveViewModel {
             )
             persistQueue()
             notifyAttentionIfNeeded(for: queue[index])
-            activeQueueItemID = nil
+            releaseSlot(item.id)
             processQueueIfNeeded()
             return
         }
@@ -1195,6 +1238,7 @@ final class DropDriveViewModel {
             queue[index].attentionKind = .space
             queue[index].errorMessage = Self.videoRecoveryMessage(.space)
             persistQueue()
+            releaseSlot(item.id)
             processQueueIfNeeded()
             return
         }
@@ -1202,8 +1246,7 @@ final class DropDriveViewModel {
         queue[index].startedAt = .now
         queue[index].attentionKind = nil
         queue[index].nextRetryAt = nil
-        activeQueueItemID = item.id
-        activeProgress = DownloadProgress(currentFileName: tr("Preparing…", "กำลังเตรียมไฟล์…"))
+        activeDownloads[item.id] = DownloadProgress(currentFileName: tr("Preparing…", "กำลังเตรียมไฟล์…"))
         persistQueue()
 
         if item.analysis.isVideo == true {
@@ -1226,15 +1269,15 @@ final class DropDriveViewModel {
         )
 
         let service = downloadService
-        downloadTask = Task {
+        downloadTasks[item.id] = Task {
             let activity = DownloadActivityService.begin()
             defer { DownloadActivityService.end(activity) }
             do {
                 let resultURL = try await TransferGuard.run(destination: destinationURL) {
                     try await service.download(request) { progress in
                         Task { @MainActor [self] in
-                            guard self.activeQueueItemID == item.id else { return }
-                            self.activeProgress = progress
+                            guard self.activeDownloads[item.id] != nil else { return }
+                            self.activeDownloads[item.id] = progress
                             if progress.bytesDownloaded > 0 || progress.completedFiles > 0 {
                                 self.clearAttention(for: item.id)
                             }
@@ -1245,11 +1288,10 @@ final class DropDriveViewModel {
                 autoRetryAttempts[item.id] = nil
                 finishActiveItem(item.id, status: .completed, resultURL: resultURL, errorMessage: nil)
             } catch is CancellationError {
-                let status: QueueItem.Status = isPausingActiveItem ? .paused : .cancelled
-                isPausingActiveItem = false
-                autoRetryAttempts[item.id] = nil
-                finishActiveItem(item.id, status: status, resultURL: nil, errorMessage: nil)
+                finishStoppedItem(item.id)
             } catch {
+                // Stopping can surface as a network error; never turn it into a retry.
+                if Task.isCancelled { return finishStoppedItem(item.id) }
                 // A network drop retries itself a few times with backoff before
                 // giving up — resume data is kept, so each retry continues from
                 // where the connection died rather than starting over.
@@ -1277,7 +1319,7 @@ final class DropDriveViewModel {
     /// are shared. yt-dlp resumes its own .part files, so pause/resume works.
     private func startVideoDownload(_ item: QueueItem, destinationURL: URL) {
         let service = videoDownloadService
-        downloadTask = Task {
+        downloadTasks[item.id] = Task {
             let activity = DownloadActivityService.begin()
             defer { DownloadActivityService.end(activity) }
             do {
@@ -1299,8 +1341,8 @@ final class DropDriveViewModel {
                         ownerName: item.analysis.ownerName
                     ) { progress in
                         Task { @MainActor [self] in
-                            guard self.activeQueueItemID == item.id else { return }
-                            self.activeProgress = progress
+                            guard self.activeDownloads[item.id] != nil else { return }
+                            self.activeDownloads[item.id] = progress
                             if progress.bytesDownloaded > 0 {
                                 self.clearAttention(for: item.id)
                             }
@@ -1311,18 +1353,12 @@ final class DropDriveViewModel {
                 autoRetryAttempts[item.id] = nil
                 finishActiveItem(item.id, status: .completed, resultURL: resultURL, errorMessage: nil)
             } catch is CancellationError {
-                let status: QueueItem.Status = isPausingActiveItem ? .paused : .cancelled
-                isPausingActiveItem = false
-                autoRetryAttempts[item.id] = nil
-                finishActiveItem(item.id, status: status, resultURL: nil, errorMessage: nil)
+                finishStoppedItem(item.id)
             } catch {
                 // URLSession-backed media can report URLError.cancelled rather
                 // than CancellationError. Never turn the user's Cancel into a retry.
                 if Task.isCancelled {
-                    let status: QueueItem.Status = isPausingActiveItem ? .paused : .cancelled
-                    isPausingActiveItem = false
-                    autoRetryAttempts[item.id] = nil
-                    finishActiveItem(item.id, status: status, resultURL: nil, errorMessage: nil)
+                    finishStoppedItem(item.id)
                     return
                 }
                 let kind =
@@ -1413,24 +1449,26 @@ final class DropDriveViewModel {
             persistQueue()
             notifyAttentionIfNeeded(for: queue[index])
         }
-        activeProgress = DownloadProgress(
+        activeDownloads[item.id] = DownloadProgress(
             currentFileName: tr(
                 "Connection lost — retrying in \(Int(delay))s (attempt \(attempt)/\(Self.autoRetryDelays.count))",
                 "เน็ตหลุด — ลองใหม่ใน \(Int(delay)) วิ (ครั้งที่ \(attempt)/\(Self.autoRetryDelays.count))"
             )
         )
 
-        downloadTask = Task {
+        downloadTasks[item.id] = Task {
             try? await Task.sleep(for: .seconds(delay))
             if Task.isCancelled {
-                let status: QueueItem.Status = isPausingActiveItem ? .paused : .cancelled
-                isPausingActiveItem = false
-                autoRetryAttempts[item.id] = nil
-                finishActiveItem(item.id, status: status, resultURL: nil, errorMessage: nil)
+                finishStoppedItem(item.id)
             } else {
                 startDownloading(item, destinationURL: destinationURL)
             }
         }
+    }
+
+    private func finishStoppedItem(_ id: UUID) {
+        autoRetryAttempts[id] = nil
+        finishActiveItem(id, status: stopStatus[id] ?? .cancelled, resultURL: nil, errorMessage: nil)
     }
 
     private func finishActiveItem(_ id: UUID, status: QueueItem.Status, resultURL: URL?, errorMessage: String?) {
@@ -1441,10 +1479,8 @@ final class DropDriveViewModel {
             // made the app believe a download was running forever, which hides
             // Download All, makes Pause/Resume no-ops, and holds the menu bar
             // icon on a progress ring that can never finish.
-            if activeQueueItemID == id {
-                activeQueueItemID = nil
-                activeProgress = nil
-                isPausingActiveItem = false
+            if activeDownloads[id] != nil {
+                releaseSlot(id)
                 autoRetryAttempts[id] = nil
                 processQueueIfNeeded()
             }
@@ -1459,8 +1495,7 @@ final class DropDriveViewModel {
             queue[index].nextRetryAt = nil
             clearAttention(for: id)
         }
-        activeQueueItemID = nil
-        activeProgress = nil
+        releaseSlot(id)
         persistQueue()
 
         let item = queue[index]
@@ -1520,7 +1555,7 @@ final class DropDriveViewModel {
             break
         }
 
-        if status == .completed, !queue.contains(where: { $0.status == .ready || $0.status == .paused }) {
+        if status == .completed, activeDownloads.isEmpty, !queue.contains(where: { $0.status == .ready || $0.status == .paused }) {
             flashCompletion()
         }
 
@@ -1533,8 +1568,13 @@ final class DropDriveViewModel {
     /// partial data at the destination — their in-flight bytes live in system temp.
     private func removePartialArtifacts(of item: QueueItem) {
         guard let destinationURL = item.destinationURL ?? selectedDestinationURL else { return }
+        // Partial files are matched by name prefix, so "Clip 1" would also match a
+        // "Clip 10" still in progress.
+        let others = queue.filter {
+            $0.id != item.id && (activeDownloads[$0.id] != nil || $0.status == .paused || $0.status == .failed)
+        }.map(\.displayName)
         if item.analysis.isVideo == true {
-            VideoDownloadService.cleanupPartials(title: item.displayName, in: destinationURL)
+            VideoDownloadService.cleanupPartials(title: item.displayName, in: destinationURL, keeping: others)
         } else if item.analysis.type == .folder {
             GoogleDriveDownloadService.removePartialFolderArtifact(
                 itemID: item.itemID, in: destinationURL, resumeID: item.id)
@@ -1548,7 +1588,8 @@ final class DropDriveViewModel {
             // which is the typed one when the item was renamed.
             GoogleDriveDownloadService.removePartialFile(
                 named: GoogleDriveDownloadService.renamed(item.analysis.name, to: item.customName),
-                in: destinationURL
+                in: destinationURL,
+                keeping: others
             )
         }
     }
@@ -1576,10 +1617,11 @@ final class DropDriveViewModel {
         }
     }
 
-    /// Cancels the active download outright; any resume data it produced is discarded.
-    func cancelActiveDownload() {
-        isPausingActiveItem = false
-        downloadTask?.cancel()
+    /// Cancels one active download outright; any resume data it produced is discarded.
+    func cancelDownload(_ id: UUID) {
+        guard activeDownloads[id] != nil else { return }
+        stopStatus[id] = .cancelled
+        downloadTasks[id]?.cancel()
     }
 
     // MARK: - Queue pause/resume
@@ -1587,23 +1629,42 @@ final class DropDriveViewModel {
     var canPauseQueue: Bool { isQueueProcessing && !isQueuePaused }
     var canResumeQueue: Bool { isQueuePaused && queue.contains { $0.status == .paused || $0.status == .ready } }
 
-    /// Stops the active download safely — resume data is kept when the server supports
+    /// Stops the active downloads safely — resume data is kept when the server supports
     /// it — and prevents the queue from auto-advancing until resumed.
     func pauseQueue() {
         guard isQueueProcessing, !isQueuePaused else { return }
         isQueuePaused = true
-        isPausingActiveItem = true
-        downloadTask?.cancel()
+        for id in activeDownloads.keys { pauseDownload(id) }
     }
 
-    /// Also the row-level Resume button, which is why this doesn't require the
-    /// queue-wide flag to be set: a paused item with the flag clear is a state
-    /// the app can reach (a queue restored from a previous session), and the
-    /// button has to work there rather than silently doing nothing.
+    /// Pauses only this item; its slot goes to the next one in the queue.
+    func pauseDownload(_ id: UUID) {
+        guard activeDownloads[id] != nil, stopStatus[id] == nil else { return }
+        stopStatus[id] = .paused
+        downloadTasks[id]?.cancel()
+    }
+
     func resumeQueue() {
-        guard isQueuePaused || queue.contains(where: { $0.status == .paused }) else { return }
         isQueuePaused = false
+        for index in queue.indices where queue[index].status == .paused { queue[index].status = .ready }
+        // Still unwinding from Pause: queue it again as soon as it has stopped.
+        for (id, status) in stopStatus where status == .paused { stopStatus[id] = .ready }
+        persistQueue()
         processQueueIfNeeded()
+    }
+
+    /// Resumes only this item, even while the rest of the queue is paused.
+    func resumeDownload(_ id: UUID) {
+        guard let index = queue.firstIndex(where: { $0.id == id }), queue[index].status == .paused else { return }
+        queue[index].status = .ready
+        persistQueue()
+        let item = queue[index]
+        if isQueuePaused, activeDownloads.count < DownloadQueuePolicy.maxConcurrentDownloads,
+           canStart(item), let destinationURL = destination(for: item) {
+            startDownloading(item, destinationURL: destinationURL)
+        } else {
+            processQueueIfNeeded()
+        }
     }
 
     /// Retries only this item; the rest of the queue's order and state are untouched.
@@ -1622,7 +1683,8 @@ final class DropDriveViewModel {
     }
 
     func removeQueueItem(_ id: UUID) {
-        guard id != activeQueueItemID else { return }
+        // An active row offers this only while it waits to retry.
+        guard activeDownloads[id] == nil else { return cancelDownload(id) }
         completedRowRemovalTasks[id]?.cancel()
         completedRowRemovalTasks[id] = nil
         // Removing an unfinished item is a cancellation from the user's point of
@@ -1681,6 +1743,7 @@ final class DropDriveViewModel {
             selectedMediaIndexes: item.selectedMediaIndexes
         ))
         persistQueue()
+        if isQueueProcessing { processQueueIfNeeded() }
     }
 
     /// Reorders pending (`.ready`) items via drag-and-drop; the active download and
@@ -1768,8 +1831,8 @@ final class DropDriveViewModel {
     /// answers is raised the first time the window is opened, not at launch, and
     /// a download can already be running by then: a link from the phone inbox or
     /// the right-click Service starts one without the window ever being opened.
-    /// Replacing the array dropped that item while `activeQueueItemID` still
-    /// pointed at it, and when it finished `finishActiveItem` found no matching
+    /// Replacing the array dropped that item while its slot was still
+    /// held, and when it finished `finishActiveItem` found no matching
     /// row and returned before clearing the active state — leaving the app
     /// permanently "downloading", with no control able to start anything else.
     func restoreSavedQueue() {

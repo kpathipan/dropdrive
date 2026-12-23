@@ -1032,17 +1032,19 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
 
         progress(DownloadProgress(currentFileName: rootMetadata.name, totalFiles: 1, totalBytes: rootMetadata.size ?? 0))
         let tracker = ProgressTracker(totalFiles: 1, totalBytes: rootMetadata.size ?? 0)
-        let fileURL = try await downloadFile(
-            rootMetadata,
-            into: request.destinationURL,
-            credential: credential,
-            resourceKeys: resourceKeys,
-            resumeID: request.resumeID,
-            avoidingOverwrite: true,
-            overrideBaseName: request.customName
-        ) { chunkSize in
-            if let update = tracker.addingBytes(chunkSize) {
-                progress(update)
+        let fileURL = try await TransferSlots.files.run(owner: request.resumeID) { [resourceKeys] in
+            try await downloadFile(
+                rootMetadata,
+                into: request.destinationURL,
+                credential: credential,
+                resourceKeys: resourceKeys,
+                resumeID: request.resumeID,
+                avoidingOverwrite: true,
+                overrideBaseName: request.customName
+            ) { chunkSize in
+                if let update = tracker.addingBytes(chunkSize) {
+                    progress(update)
+                }
             }
         }
         progress(tracker.completingFile())
@@ -1149,6 +1151,7 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
 
         let tracker = ProgressTracker(totalFiles: plan.count, totalBytes: totalBytes, completedFiles: completedFiles, bytesDownloaded: completedBytes)
         var remaining = pending[...]
+        let fileResourceKeys = downloadResourceKeys
 
         // Bounded-concurrency worker pool: `maxConcurrentFileDownloads` files in
         // flight at once, refilling as each finishes, rather than the unbounded
@@ -1159,18 +1162,20 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
             func startNext() {
                 guard let item = remaining.popFirst() else { return }
                 group.addTask {
-                    try Task.checkCancellation()
-                    progress(tracker.startingFile(item.file.name))
-                    try await downloadFile(
-                        item.file,
-                        into: item.destinationFolderURL,
-                        credential: credential,
-                        resourceKeys: downloadResourceKeys,
-                        resumeID: request.resumeID,
-                        overrideBaseName: item.localName
-                    ) { chunkSize in
-                        if let update = tracker.addingBytes(chunkSize) {
-                            progress(update)
+                    // Shared with every other active download, not five per folder.
+                    try await TransferSlots.files.run(owner: request.resumeID) {
+                        progress(tracker.startingFile(item.file.name))
+                        try await downloadFile(
+                            item.file,
+                            into: item.destinationFolderURL,
+                            credential: credential,
+                            resourceKeys: fileResourceKeys,
+                            resumeID: request.resumeID,
+                            overrideBaseName: item.localName
+                        ) { chunkSize in
+                            if let update = tracker.addingBytes(chunkSize) {
+                                progress(update)
+                            }
                         }
                     }
                     progress(tracker.completingFile())
@@ -1948,13 +1953,15 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
     /// from its type. Matched by prefix for that reason — still scoped to this
     /// item's own name, so a different download running into the same folder is
     /// never touched.
-    static func removePartialFile(named name: String, in folderURL: URL) {
+    static func removePartialFile(named name: String, in folderURL: URL, keeping others: [String] = []) {
         let base = sanitizedName(name)
+        let kept = others.map(sanitizedName).filter { $0.hasPrefix(base) }
         let contents = (try? FileManager.default.contentsOfDirectory(
             at: folderURL, includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]
         )) ?? []
         for url in contents
-        where url.pathExtension == partialExtension && url.deletingPathExtension().lastPathComponent.hasPrefix(base) {
+        where url.pathExtension == partialExtension && url.deletingPathExtension().lastPathComponent.hasPrefix(base)
+            && !kept.contains(where: url.lastPathComponent.hasPrefix) {
             try? FileManager.default.removeItem(at: url)
         }
     }

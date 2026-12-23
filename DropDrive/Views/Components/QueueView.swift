@@ -4,16 +4,16 @@ struct QueueView: View {
     let queue: [QueueItem]
     let summary: QueueSummary
     let canStartQueue: Bool
-    let activeProgress: DownloadProgress?
+    let activeDownloads: [UUID: DownloadProgress]
     let highlightedItemID: UUID?
     let canPauseQueue: Bool
     let canResumeQueue: Bool
     let onStartQueue: () -> Void
     let onRemove: (UUID) -> Void
     let onRetry: (UUID) -> Void
-    let onCancelActive: () -> Void
-    let onPauseActive: () -> Void
-    let onResumePaused: () -> Void
+    let onCancel: (UUID) -> Void
+    let onPause: (UUID) -> Void
+    let onResume: (UUID) -> Void
     let onRevealInFinder: (QueueItem) -> Void
     let onOpen: (QueueItem) -> Void
     let onCopyLink: (QueueItem) -> Void
@@ -33,12 +33,12 @@ struct QueueView: View {
                 QueueRow(
                     item: item,
                     isHighlighted: item.id == highlightedItemID,
-                    progress: item.status == .downloading ? activeProgress : nil,
+                    progress: item.status == .downloading ? activeDownloads[item.id] : nil,
                     onRemove: { onRemove(item.id) },
                     onRetry: { onRetry(item.id) },
-                    onCancelActive: onCancelActive,
-                    onPauseActive: onPauseActive,
-                    onResumePaused: onResumePaused,
+                    onCancel: { onCancel(item.id) },
+                    onPause: { onPause(item.id) },
+                    onResume: { onResume(item.id) },
                     onRevealInFinder: { onRevealInFinder(item) },
                     onOpen: { onOpen(item) },
                     onCopyLink: { onCopyLink(item) },
@@ -155,9 +155,9 @@ private struct QueueRow: View {
     let progress: DownloadProgress?
     let onRemove: () -> Void
     let onRetry: () -> Void
-    let onCancelActive: () -> Void
-    let onPauseActive: () -> Void
-    let onResumePaused: () -> Void
+    let onCancel: () -> Void
+    let onPause: () -> Void
+    let onResume: () -> Void
     let onRevealInFinder: () -> Void
     let onOpen: () -> Void
     let onCopyLink: () -> Void
@@ -430,11 +430,11 @@ private struct QueueRow: View {
                 Text(remainingText(progress))
                     .stableLiveMetric(width: DDMetrics.progressETAWidth)
 
-                Button(tr("Pause", "หยุดพัก"), action: onPauseActive)
+                Button(tr("Pause", "หยุดพัก"), action: onPause)
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
 
-                Button(tr("Cancel", "ยกเลิก"), role: .cancel, action: onCancelActive)
+                Button(tr("Cancel", "ยกเลิก"), role: .cancel, action: onCancel)
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
             }
@@ -556,7 +556,7 @@ private struct QueueRow: View {
                 Image(systemName: "slash.circle")
                     .foregroundStyle(.secondary)
             case .paused:
-                Button(tr("Resume", "โหลดต่อ"), action: onResumePaused)
+                Button(tr("Resume", "โหลดต่อ"), action: onResume)
                     .buttonStyle(.plain)
                     .font(.dd(11, .medium))
                     .foregroundStyle(DDTheme.accent)

@@ -529,7 +529,7 @@ struct VideoDownloadService: Sendable {
                         "Making Mac-compatible H.264…",
                         "กำลังแปลงเป็น H.264 สำหรับ Mac…"
                     )))
-                    try await Self.transcodeToH264(at: resultURL)
+                    try await TransferSlots.conversions.run(owner: UUID()) { try await Self.transcodeToH264(at: resultURL) }
                 }
                 try await Self.validatePlayableMedia(at: resultURL, audioOnly: audioOnly)
             } catch {
@@ -560,7 +560,7 @@ struct VideoDownloadService: Sendable {
                     "Making \(file.lastPathComponent) Mac-compatible…",
                     "กำลังแปลง \(file.lastPathComponent) สำหรับ Mac…"
                 )))
-                try await transcodeToH264(at: file)
+                try await TransferSlots.conversions.run(owner: UUID()) { try await Self.transcodeToH264(at: file) }
             }
             try await validatePlayableMedia(at: file, audioOnly: audioOnly)
         }
@@ -1070,16 +1070,18 @@ struct VideoDownloadService: Sendable {
     /// verbatim. A literal `hasPrefix` missed those and left `.part`/`.ytdl`
     /// fragments behind after every cancel — exactly the kind of orphaned scratch
     /// file that has filled this user's disk before.
-    static func cleanupPartials(title: String, in destination: URL) {
+    static func cleanupPartials(title: String, in destination: URL, keeping others: [String] = []) {
         let contents = (try? FileManager.default.contentsOfDirectory(
             at: destination, includingPropertiesForKeys: nil,
             options: [.skipsSubdirectoryDescendants]
         )) ?? []
         let prefix = Self.alphanumericSkeleton(String(title.prefix(60)))
         guard !prefix.isEmpty else { return }
+        let kept = others.map { Self.alphanumericSkeleton(String($0.prefix(60))) }.filter { $0.hasPrefix(prefix) }
         for file in contents {
             let name = file.lastPathComponent
-            guard Self.alphanumericSkeleton(name).hasPrefix(prefix) else { continue }
+            let skeleton = Self.alphanumericSkeleton(name)
+            guard skeleton.hasPrefix(prefix), !kept.contains(where: skeleton.hasPrefix) else { continue }
             if name.hasSuffix(".part") || name.hasSuffix(".ytdl") || name.contains(".part-Frag") {
                 try? FileManager.default.removeItem(at: file)
             }

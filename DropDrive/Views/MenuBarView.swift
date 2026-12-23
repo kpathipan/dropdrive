@@ -448,16 +448,16 @@ struct MenuBarView: View {
                                 queue: viewModel.queue,
                                 summary: viewModel.queueSummary,
                                 canStartQueue: viewModel.canStartQueue,
-                                activeProgress: viewModel.activeProgress,
+                                activeDownloads: viewModel.activeDownloads,
                                 highlightedItemID: viewModel.highlightedQueueItemID,
                                 canPauseQueue: viewModel.canPauseQueue,
                                 canResumeQueue: viewModel.canResumeQueue,
                                 onStartQueue: viewModel.startQueueDownloads,
                                 onRemove: viewModel.removeQueueItem,
                                 onRetry: viewModel.retryQueueItem,
-                                onCancelActive: viewModel.cancelActiveDownload,
-                                onPauseActive: viewModel.pauseQueue,
-                                onResumePaused: viewModel.resumeQueue,
+                                onCancel: viewModel.cancelDownload,
+                                onPause: viewModel.pauseDownload,
+                                onResume: viewModel.resumeDownload,
                                 onRevealInFinder: { item in
                                     guard let url = item.resultURL else { return }
                                     NSWorkspace.shared.activateFileViewerSelecting([url])

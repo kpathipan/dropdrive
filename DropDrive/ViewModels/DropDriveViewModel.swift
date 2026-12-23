@@ -1559,6 +1559,7 @@ final class DropDriveViewModel {
             flashCompletion()
         }
 
+        clearPauseIfNothingIsHeld()
         processQueueIfNeeded()
     }
 
@@ -1653,6 +1654,12 @@ final class DropDriveViewModel {
         processQueueIfNeeded()
     }
 
+    /// With nothing left to resume, "Resume all" disappears; a flag still set
+    /// then would hold back every later download.
+    private func clearPauseIfNothingIsHeld() {
+        if stopStatus.isEmpty, !queue.contains(where: { $0.status == .paused || $0.status == .ready }) { isQueuePaused = false }
+    }
+
     /// Resumes only this item, even while the rest of the queue is paused.
     func resumeDownload(_ id: UUID) {
         guard let index = queue.firstIndex(where: { $0.id == id }), queue[index].status == .paused else { return }
@@ -1662,6 +1669,7 @@ final class DropDriveViewModel {
         if isQueuePaused, activeDownloads.count < DownloadQueuePolicy.maxConcurrentDownloads,
            canStart(item), let destinationURL = destination(for: item) {
             startDownloading(item, destinationURL: destinationURL)
+            clearPauseIfNothingIsHeld()
         } else {
             processQueueIfNeeded()
         }
@@ -1694,6 +1702,7 @@ final class DropDriveViewModel {
             removePartialArtifacts(of: item)
         }
         queue.removeAll { $0.id == id }
+        clearPauseIfNothingIsHeld()
         persistQueue()
         ResumeEnvelopeStore.clear(for: id)
         autoRetryAttempts[id] = nil

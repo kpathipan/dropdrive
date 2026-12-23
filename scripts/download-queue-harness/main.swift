@@ -112,6 +112,26 @@ do {
     check("pausing and resuming at once loses nothing", model.queue.allSatisfy { $0.status == .completed })
 }
 
+// Resuming the only paused row must not leave the queue paused behind it.
+do {
+    let (model, engine) = makeQueue()
+    await add(["clip-number-1"], to: model)
+    await wait("it starts") { engine.running.count == 1 }
+    model.pauseQueue()
+    await wait("it pauses") { item("clip-number-1", model).status == .paused }
+    model.resumeDownload(item("clip-number-1", model).id)
+    await add(["clip-number-2"], to: model)
+    await wait("a new link starts beside it") { engine.running.count == 2 }
+    engine.release(ids(1...2))
+    await wait("both finish") { !model.isQueueProcessing }
+    await add(["clip-number-3"], to: model)
+    await wait("a later link starts") { engine.running == ["clip-number-3"] }
+    model.pauseQueue()
+    await wait("it pauses again") { !model.isQueueProcessing }
+    model.removeQueueItem(item("clip-number-3", model).id)
+    check("the queue is not left paused with nothing to resume", !model.isQueuePaused)
+}
+
 // 3. Same-name files never share a partial file.
 do {
     let (model, engine) = makeQueue()
@@ -178,6 +198,9 @@ do {
     func conflict(_ a: QueueItem, _ b: QueueItem, _ second: URL? = nil, limited: Bool = false) -> Bool {
         DownloadQueuePolicy.conflicts(a, in: second ?? here, b, in: second ?? here, speedLimited: limited)
     }
+    check("a numbered copy waits for its original", conflict(video("A.mp4"), video("A (1).mp4")))
+    let long = String(repeating: "ที่", count: 30)
+    check("titles that only differ past the filename limit take turns", conflict(video(long + "หนึ่ง"), video(long + "สอง")))
     check("different names run together", !conflict(video("Clip 1"), video("Clip 10")))
     check("same name in another folder runs together", !DownloadQueuePolicy.conflicts(video("A"), in: here, video("A"), in: there, speedLimited: false))
     check("a speed limit keeps videos apart", conflict(video("A"), video("B"), limited: true))

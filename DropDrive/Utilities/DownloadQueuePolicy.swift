@@ -15,10 +15,16 @@ enum DownloadQueuePolicy {
         return !names(a).isDisjoint(with: names(b)) || fills(first, a) || fills(second, b)
     }
 
-    /// With and without extension: a typed name gets its extension only once the download starts.
+    /// With and without extension: a typed name gets its extension only once the
+    /// download starts. "A" and "A (1)" count as one name because a file already on
+    /// disk turns the first into the second, and long names are cut because yt-dlp
+    /// truncates titles to 200 bytes.
     private static func names(_ item: QueueItem) -> Set<String> {
         let name = normalized(item.displayName)
-        return [name, (name as NSString).deletingPathExtension]
+        return Set([name, (name as NSString).deletingPathExtension].map { name in
+            let base = name.replacingOccurrences(of: #" \(\d+\)$"#, with: "", options: .regularExpression)
+            return String(String.UnicodeScalarView(base.unicodeScalars.prefix(60)))
+        })
     }
 
     /// A folder saved into a destination of the same name writes straight into it.

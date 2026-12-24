@@ -136,14 +136,49 @@ private struct DownloadInterruption: Error {
     let cause: Error?
 }
 
+/// The token for one download. Google's tokens last about an hour, so a long
+/// download asks again as it goes; the login manager renews one that is within a
+/// minute of expiring, which is why re-asking every 30 seconds is enough.
+private actor DriveTokenSource {
+    nonisolated let accountID: String
+    private let loginManager: LoginManaging
+    private let recheckAfter: Duration
+    private var token: String
+    private var checkedAt = ContinuousClock.now // Keeps counting while the Mac sleeps.
+    private var renewal: Task<String, Error>?
+
+    init(_ access: GoogleAccessToken, loginManager: LoginManaging, recheckAfter: Duration) {
+        accountID = access.accountID
+        token = access.token
+        self.loginManager = loginManager
+        self.recheckAfter = recheckAfter
+    }
+
+    /// Throws only when the network stopped the renewal, so the caller retries.
+    func current() async throws -> String {
+        if let renewal { return try await renewal.value }
+        guard checkedAt.duration(to: .now) >= recheckAfter else { return token }
+        let task = Task { [loginManager, accountID, token] in
+            do { return try await loginManager.validAccessToken(for: accountID).token }
+            catch let error as URLError { throw error }
+            catch { return token } // Signed out or revoked: Drive's own answer explains it.
+        }
+        renewal = task
+        defer { renewal = nil }
+        token = try await task.value
+        checkedAt = .now
+        return token
+    }
+}
+
 /// Either an OAuth bearer token (private, user-authorized access) or a project API key
 /// (anonymous access to publicly-shared files/folders, no sign-in required).
 private nonisolated enum DriveCredential: Sendable {
-    case oauth(token: String, accountID: String)
+    case oauth(DriveTokenSource)
     case apiKey(String)
 
     var accountID: String? {
-        if case .oauth(_, let accountID) = self { return accountID }
+        if case .oauth(let source) = self { return source.accountID }
         return nil
     }
 
@@ -155,9 +190,9 @@ private nonisolated enum DriveCredential: Sendable {
         }
     }
 
-    nonisolated func applying(to request: inout URLRequest) {
-        if case .oauth(let token, _) = self {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    nonisolated func applying(to request: inout URLRequest) async throws {
+        if case .oauth(let source) = self {
+            request.setValue("Bearer \(try await source.current())", forHTTPHeaderField: "Authorization")
         }
     }
 }
@@ -755,13 +790,19 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
 
     private let loginManager: LoginManaging
     private let urlSession: URLSession
+    private let tokenRecheck: Duration
     private let destinationCapacity: @Sendable (URL) -> DestinationCapacity.State
 
-    init(loginManager: LoginManaging, urlSession: URLSession = .shared,
+    init(loginManager: LoginManaging, urlSession: URLSession = .shared, tokenRecheck: Duration = .seconds(30),
          destinationCapacity: @escaping @Sendable (URL) -> DestinationCapacity.State = { DestinationCapacity.inspect($0) }) {
         self.loginManager = loginManager
         self.urlSession = urlSession
+        self.tokenRecheck = tokenRecheck
         self.destinationCapacity = destinationCapacity
+    }
+
+    private func oauth(_ access: GoogleAccessToken) -> DriveCredential {
+        .oauth(DriveTokenSource(access, loginManager: loginManager, recheckAfter: tokenRecheck))
     }
 
     // MARK: - Link analysis
@@ -798,7 +839,7 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
         guard tokenSet.hasAccounts, !tokenSet.tokens.isEmpty else { return .needsAuthentication }
 
         for access in tokenSet.tokens {
-            let credential = DriveCredential.oauth(token: access.token, accountID: access.accountID)
+            let credential = oauth(access)
             do {
                 let metadata = try await fetchMetadata(fileID: itemID, credential: credential, resourceKeys: resourceKeys)
                 let (resolved, updatedKeys) = try await resolvingShortcut(metadata, credential: credential, resourceKeys: resourceKeys)
@@ -1224,20 +1265,24 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
         if case .success(let analysis) = cachedAnalysis { analyzedAccountID = analysis.accessAccountID }
         else { analyzedAccountID = nil }
         let rememberedAccountID = await DriveAccountAccessCache.shared.accountID(for: itemID)
-        let preferred = preferredAccountID ?? analyzedAccountID ?? rememberedAccountID
-        let tokenSet = await loginManager.cachedAccessTokens(preferredAccountID: preferred)
-        guard let first = tokenSet.tokens.first else { throw DriveDownloadError.authenticationRequired }
 
         // A queue item carries the account proven during analysis, so no extra
-        // preflight is needed in the common path. Older saved queues have no ID;
-        // test candidates cheaply before committing the transfer to one.
-        if preferredAccountID == first.accountID || analyzedAccountID == first.accountID {
-            return .oauth(token: first.token, accountID: first.accountID)
+        // preflight is needed in the common path. Being offline here must read as
+        // a network problem, or a retry would stop and ask for access instead.
+        if let known = preferredAccountID ?? analyzedAccountID {
+            do { return oauth(try await loginManager.validAccessToken(for: known)) }
+            catch let error as URLError { throw error }
+            catch {} // That account is gone; another one may still open the item.
         }
+
+        // Older saved queues have no ID; test candidates cheaply before
+        // committing the transfer to one.
+        let tokenSet = await loginManager.cachedAccessTokens(preferredAccountID: rememberedAccountID)
+        guard !tokenSet.tokens.isEmpty else { throw DriveDownloadError.authenticationRequired }
 
         var lastAccessError: Error?
         for access in tokenSet.tokens {
-            let credential = DriveCredential.oauth(token: access.token, accountID: access.accountID)
+            let credential = oauth(access)
             do {
                 _ = try await fetchMetadata(fileID: itemID, credential: credential, resourceKeys: resourceKeys)
                 await DriveAccountAccessCache.shared.remember(accountID: access.accountID, for: [itemID])
@@ -1446,7 +1491,7 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
         credential.applying(to: &components)
 
         var request = URLRequest(url: components.url!)
-        credential.applying(to: &request)
+        try await credential.applying(to: &request)
         Self.applyResourceKeys(resourceKeys, to: &request)
 
         let (data, response) = try await urlSession.data(for: request)
@@ -1475,7 +1520,7 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
             credential.applying(to: &components)
 
             var request = URLRequest(url: components.url!)
-            credential.applying(to: &request)
+            try await credential.applying(to: &request)
             Self.applyResourceKeys(resourceKeys, to: &request)
 
             let (data, response) = try await urlSession.data(for: request)
@@ -1592,22 +1637,27 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
             }
         }
 
-        var request = URLRequest(url: requestURL)
-        credential.applying(to: &request)
-        Self.applyResourceKeys(resourceKeys, to: &request)
-
-        let coordinator = DownloadTaskCoordinator(destinationURL: destinationURL, onBytes: onBytes)
-        // Ephemeral: a one-shot binary file download has no business populating
-        // the shared URL cache or cookie storage.
-        let session = URLSession(configuration: .ephemeral, delegate: coordinator, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        func transfer(resuming resumeData: Data?) async throws -> URL {
+            let coordinator = DownloadTaskCoordinator(destinationURL: destinationURL, onBytes: onBytes)
+            // Ephemeral: a one-shot binary file download has no business populating
+            // the shared URL cache or cookie storage.
+            let session = URLSession(configuration: .ephemeral, delegate: coordinator, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            if let resumeData { return try await coordinator.resume(session: session, resumeData: resumeData) }
+            var request = URLRequest(url: requestURL)
+            try await credential.applying(to: &request)
+            Self.applyResourceKeys(resourceKeys, to: &request)
+            return try await coordinator.run(session: session, request: request)
+        }
 
         do {
             let result: URL
-            if let matchingResumeData {
-                result = try await coordinator.resume(session: session, resumeData: matchingResumeData)
-            } else {
-                result = try await coordinator.run(session: session, request: request)
+            do {
+                result = try await transfer(resuming: matchingResumeData)
+            } catch DriveDownloadError.server(401, _) where matchingResumeData != nil {
+                // Resume data replays the original request, token included, so
+                // one paused for over an hour is refused. Fetch that file again.
+                result = try await transfer(resuming: nil)
             }
             try Self.verifyChecksum(of: result, expectedMD5: file.md5Checksum)
             ResumeEnvelopeStore.clear(for: resumeID)
@@ -1661,7 +1711,7 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
         if let known = await RangeSupportCache.shared.get(host) { return known }
 
         var request = URLRequest(url: url)
-        credential.applying(to: &request)
+        guard (try? await credential.applying(to: &request)) != nil else { return false }
         Self.applyResourceKeys(resourceKeys, to: &request)
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
 
@@ -1729,26 +1779,30 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
                             var attempt = 0
                             while offset <= range.upperBound {
                                 try Task.checkCancellation()
-                                var partRequest = URLRequest(url: requestURL)
-                                credential.applying(to: &partRequest)
-                                Self.applyResourceKeys(resourceKeys, to: &partRequest)
-                                partRequest.timeoutInterval = 30
-                                partRequest.setValue("bytes=\(offset)-\(range.upperBound)", forHTTPHeaderField: "Range")
-
-                                // One handle per range: each keeps its own file offset, so
-                                // concurrent writes to different regions don't interfere.
-                                let handle = try FileHandle(forWritingTo: stagingURL)
-                                let coordinator = try RangedStreamCoordinator(
-                                    fileHandle: handle,
-                                    startOffset: UInt64(offset),
-                                    expectedBytes: range.upperBound - offset + 1,
-                                    onBytes: onBytes,
-                                    detectSlowTransfer: attempt < 2,
-                                    totalBytes: totalBytes
-                                )
-                                let session = URLSession(configuration: .ephemeral, delegate: coordinator, delegateQueue: nil)
-                                defer { session.finishTasksAndInvalidate() }
+                                var received: Int64 = 0
                                 do {
+                                    var partRequest = URLRequest(url: requestURL)
+                                    try await credential.applying(to: &partRequest)
+                                    Self.applyResourceKeys(resourceKeys, to: &partRequest)
+                                    partRequest.timeoutInterval = 30
+                                    partRequest.setValue("bytes=\(offset)-\(range.upperBound)", forHTTPHeaderField: "Range")
+
+                                    // One handle per range: each keeps its own file offset, so
+                                    // concurrent writes to different regions don't interfere.
+                                    let handle = try FileHandle(forWritingTo: stagingURL)
+                                    let coordinator = try RangedStreamCoordinator(
+                                        fileHandle: handle,
+                                        startOffset: UInt64(offset),
+                                        expectedBytes: range.upperBound - offset + 1,
+                                        onBytes: onBytes,
+                                        detectSlowTransfer: attempt < 2,
+                                        totalBytes: totalBytes
+                                    )
+                                    let session = URLSession(configuration: .ephemeral, delegate: coordinator, delegateQueue: nil)
+                                    defer {
+                                        session.finishTasksAndInvalidate()
+                                        received = coordinator.receivedBytes
+                                    }
                                     try await coordinator.run(session: session, request: partRequest)
                                     break
                                 } catch {
@@ -1758,7 +1812,7 @@ nonisolated struct GoogleDriveDownloadService: DownloadServicing {
                                           attempt < 3 else { throw error }
                                     // Keep the valid prefix already written, and request
                                     // only the missing suffix. No double-counted progress.
-                                    offset += coordinator.receivedBytes
+                                    offset += received
                                     attempt += 1
                                 }
                             }

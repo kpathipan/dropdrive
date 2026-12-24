@@ -18,12 +18,13 @@ protocol LoginManaging: Sendable {
     func signIn() async throws -> GoogleAccountSnapshot
     func removeAccount(userID: String) -> GoogleAccountSnapshot
     func setDefaultAccount(userID: String) -> GoogleAccountSnapshot
-    func validAccessToken(for accountID: String?) async throws -> GoogleAccessToken
+    func validAccessToken(for accountID: String) async throws -> GoogleAccessToken
     func cachedAccessTokens(preferredAccountID: String?) async -> GoogleAccessTokenSet
 }
 
 struct StubLogin: LoginManaging {
     var tokens = [GoogleAccessToken(accountID: "account-1", token: "test-token")]
+    var renew: (@Sendable (String) async throws -> String)?
     private var snapshot: GoogleAccountSnapshot {
         GoogleAccountSnapshot(
             accounts: tokens.map { GoogleAccount(userID: $0.accountID) },
@@ -36,7 +37,11 @@ struct StubLogin: LoginManaging {
     func signIn() async throws -> GoogleAccountSnapshot { snapshot }
     func removeAccount(userID: String) -> GoogleAccountSnapshot { snapshot }
     func setDefaultAccount(userID: String) -> GoogleAccountSnapshot { snapshot }
-    func validAccessToken(for accountID: String?) async throws -> GoogleAccessToken { tokens.first! }
+    func validAccessToken(for accountID: String) async throws -> GoogleAccessToken {
+        if let renew { return GoogleAccessToken(accountID: accountID, token: try await renew(accountID)) }
+        guard let token = tokens.first(where: { $0.accountID == accountID }) else { throw CocoaError(.userCancelled) }
+        return token
+    }
     func cachedAccessTokens(preferredAccountID: String?) async -> GoogleAccessTokenSet {
         var ordered = tokens
         if let preferredAccountID, let index = ordered.firstIndex(where: { $0.accountID == preferredAccountID }) {
@@ -85,5 +90,49 @@ extension URLSessionConfiguration {
             config.protocolClasses = [stub]
         }
         return config
+    }
+}
+
+import Network
+
+/// Serves the start of a file, then answers any resumed request with 401.
+nonisolated final class StaleServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "stale-server")
+    private var authorization: String?
+    var resumedWith: String? { queue.sync { authorization } }
+
+    init() throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+    }
+    func start() async throws -> UInt16 {
+        listener.newConnectionHandler = { [self] connection in
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [self] data, _, _, _ in
+                let lines = String(decoding: data ?? Data(), as: UTF8.self).components(separatedBy: "\r\n")
+                func header(_ name: String) -> String? {
+                    lines.first { $0.lowercased().hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) }
+                }
+                if header("range") != nil {
+                    authorization = header("authorization")
+                    connection.send(content: Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), completion: .idempotent)
+                } else {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n\r\n"
+                    connection.send(content: Data(head.utf8) + Data(count: 1_000_000), completion: .idempotent)
+                }
+            }
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            listener.stateUpdateHandler = { [listener] state in
+                switch state {
+                case .ready: listener.stateUpdateHandler = nil; continuation.resume(returning: listener.port!.rawValue)
+                case .failed(let error): listener.stateUpdateHandler = nil; continuation.resume(throwing: error)
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
     }
 }

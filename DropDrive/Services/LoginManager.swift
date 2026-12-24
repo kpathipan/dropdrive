@@ -12,7 +12,7 @@ protocol LoginManaging: Sendable {
     func signIn() async throws -> GoogleAccountSnapshot
     func removeAccount(userID: String) -> GoogleAccountSnapshot
     func setDefaultAccount(userID: String) -> GoogleAccountSnapshot
-    func validAccessToken(for accountID: String?) async throws -> GoogleAccessToken
+    func validAccessToken(for accountID: String) async throws -> GoogleAccessToken
     func cachedAccessTokens(preferredAccountID: String?) async -> GoogleAccessTokenSet
 }
 
@@ -174,10 +174,15 @@ final class LoginManager: LoginManaging {
         return GoogleAccessTokenSet(hasAccounts: !accounts.isEmpty, tokens: tokens)
     }
 
-    func validAccessToken(for accountID: String?) async throws -> GoogleAccessToken {
-        let available = await cachedAccessTokens(preferredAccountID: accountID)
-        guard let token = available.tokens.first else { throw LoginManagerError.notSignedIn }
-        return token
+    /// This exact account's token, renewed if it is about to expire. Throws a
+    /// `URLError` when only the network is in the way.
+    func validAccessToken(for accountID: String) async throws -> GoogleAccessToken {
+        guard let session = loadSession(for: accountID), session.authState.isAuthorized,
+              Self.grantedScopes(of: session).contains(Self.driveReadonlyScope) else { throw LoginManagerError.notSignedIn }
+        do { return GoogleAccessToken(accountID: accountID, token: try await accessToken(for: session, accountID: accountID)) }
+        catch let error as NSError where error.domain == OIDGeneralErrorDomain && error.code == OIDErrorCode.networkError.rawValue {
+            throw error.userInfo[NSUnderlyingErrorKey] as? URLError ?? URLError(.notConnectedToInternet)
+        }
     }
 
     /// Explicit, one-time incremental consent from the app UI. Uploads never

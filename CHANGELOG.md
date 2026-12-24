@@ -5,6 +5,13 @@ All notable changes to DropDrive are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/).
 
+## [6.28.1] - 2026-12-24
+
+- Mac downloads: renew the Google sign-in while downloading, so folders and
+  files that take longer than an hour no longer stop partway. A file paused for
+  longer than that starts over instead of failing, and losing the connection
+  during a retry is treated as a network problem rather than missing access.
+
 ## [6.28.0] - 2026-12-23
 
 ### Changed

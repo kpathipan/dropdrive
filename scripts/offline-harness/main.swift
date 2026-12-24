@@ -84,6 +84,27 @@ final class Counter: @unchecked Sendable {
 }
 let counter = Counter()
 let mediaCounter = Counter()
+
+/// Issues tokens that really expire, and lets the stubbed Drive refuse old ones.
+/// Like the login manager, it hands out a new one shortly before that happens.
+final class TokenOffice: @unchecked Sendable {
+    private let lock = NSLock()
+    private let life: TimeInterval
+    private var issued: [(token: String, expires: Date)] = []
+    init(life: TimeInterval) { self.life = life }
+    func current() -> String {
+        lock.lock(); defer { lock.unlock() }
+        if let last = issued.last, last.expires.timeIntervalSinceNow > life / 2 { return last.token }
+        issued.append(("timed-\(issued.count)", Date(timeIntervalSinceNow: life)))
+        return issued.last!.token
+    }
+    func accepts(_ authorization: String?) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return issued.contains { "Bearer \($0.token)" == authorization && $0.expires > Date() }
+    }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return issued.count }
+}
+nonisolated(unsafe) var tokenOffice: TokenOffice?
 nonisolated(unsafe) var mediaDelay: TimeInterval = 0
 
 final class DriveStub: URLProtocol, @unchecked Sendable {
@@ -110,6 +131,15 @@ final class DriveStub: URLProtocol, @unchecked Sendable {
                 return // connected but stalled: the watchdog must cancel it
             }
             client?.urlProtocol(self, didLoad: Data([1, 2, 3, 4, 5]))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+
+        if let tokenOffice, !tokenOffice.accepts(request.value(forHTTPHeaderField: "Authorization")) {
+            counter.hit("expired")
+            let response = HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("expired".utf8))
             client?.urlProtocolDidFinishLoading(self)
             return
         }
@@ -780,6 +810,74 @@ if case .failure(let error) = abandoned { pass("cancelling a waiting task ends i
 else { pass("cancelling a waiting task ends it at once", false) }
 try await one.run(owner: UUID()) { conversions.finish("next") }
 check("a cancelled holder gives its slot back", conversions.finished, ["next"])
+
+// MARK: - 10. Downloads that outlive their Google token
+
+print("--- token renewal")
+func freshFolder(_ name: String) throws -> URL {
+    let url = sandbox.appendingPathComponent(name)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+func timedService(_ office: TokenOffice) -> GoogleDriveDownloadService {
+    GoogleDriveDownloadService(loginManager: StubLogin(tokens: [GoogleAccessToken(accountID: "account-1", token: office.current())],
+                                                       renew: { _ in office.current() }),
+                               urlSession: session, tokenRecheck: .milliseconds(50))
+}
+func timedRequest(_ id: String, _ folder: URL, _ resumeID: UUID = UUID()) -> DownloadRequest {
+    DownloadRequest(driveLink: "x", itemID: id, destinationURL: folder, resourceKey: nil, accessAccountID: "account-1", resumeID: resumeID)
+}
+do {
+    let office = TokenOffice(life: 0.8)
+    tokenOffice = office; mediaDelay = 0.15; counter.reset()
+    let folder = try await timedService(office).download(timedRequest("root", try freshFolder("timed-folder"))) { _ in }
+    let files = descendants(of: folder, skipsHidden: true).filter { !$0.hasDirectoryPath }
+    check("a folder outliving its token finishes", files.count, expectedFiles)
+    pass("the token was renewed along the way", office.count >= 3, "\(office.count) tokens")
+    check("no request went out with an expired token", counter.count("expired"), 0)
+    mediaDelay = 0
+}
+do {
+    // Building each 8 MB chunk keeps the stub busy, so a request can wait a while
+    // before its token is looked at; the slack has to cover that.
+    let office = TokenOffice(life: 1.2), began = Date()
+    tokenOffice = office; counter.reset()
+    let url = try await timedService(office).download(timedRequest(bigID, try freshFolder("timed-big"))) { _ in }
+    pass("a large file outliving its token is byte-identical", try Data(contentsOf: url) == contents(for: bigID, size: bigDeclaredSize))
+    let took = Date().timeIntervalSince(began)
+    pass("large file outlived its first token", took > 1.2 && office.count >= 3, String(format: "%.1fs, %d tokens", took, office.count))
+    check("large file never fell back to one slow stream", counter.count("media"), counter.count("range"))
+}
+tokenOffice = nil
+
+let offline = GoogleDriveDownloadService(loginManager: StubLogin(renew: { _ in throw URLError(.notConnectedToInternet) }), urlSession: session)
+do {
+    _ = try await offline.download(timedRequest("solo", try freshFolder("timed-offline"))) { _ in }
+    pass("being offline at renewal is a network error", false)
+} catch { pass("being offline at renewal is a network error", (error as? URLError)?.code == .notConnectedToInternet, "\(error)") }
+
+let gone = GoogleDriveDownloadService(loginManager: StubLogin(renew: { _ in throw CocoaError(.userCancelled) }), urlSession: session)
+_ = try await gone.download(timedRequest("solo", try freshFolder("timed-gone"))) { _ in }
+pass("a removed account falls back to one that can open the item", true)
+
+// Real resume data from a real server, which replays the token it began with.
+do {
+    let server = try StaleServer()
+    let port = try await server.start()
+    var original = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/file")!)
+    original.setValue("Bearer stale", forHTTPHeaderField: "Authorization")
+    let task = URLSession.shared.downloadTask(with: original)
+    task.resume()
+    for _ in 0..<500 where task.countOfBytesReceived < 500_000 { try await Task.sleep(for: .milliseconds(10)) }
+    let resumeData = await task.cancelByProducingResumeData()
+    pass("the paused download can be resumed", resumeData != nil)
+    let id = UUID()
+    ResumeEnvelopeStore.save(ResumeEnvelope(fileName: "paused.jpg", data: resumeData ?? Data()), for: id)
+    let url = try await service.download(timedRequest("paused", try freshFolder("timed-resume"), id)) { _ in }
+    check("resuming replays the old token", server.resumedWith ?? "nothing", "Bearer stale")
+    pass("a file paused past its token starts over and finishes", try Data(contentsOf: url) == contents(for: "paused", size: fileSize))
+    pass("the stale resume data is gone", ResumeEnvelopeStore.load(for: id) == nil)
+}
 
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
 // exit() does not unwind top-level defer blocks.

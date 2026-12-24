@@ -11,7 +11,7 @@ protocol LoginManaging: Sendable {
     func signIn() async throws -> GoogleAccountSnapshot
     func removeAccount(userID: String) -> GoogleAccountSnapshot
     func setDefaultAccount(userID: String) -> GoogleAccountSnapshot
-    func validAccessToken(for accountID: String?) async throws -> GoogleAccessToken
+    func validAccessToken(for accountID: String) async throws -> GoogleAccessToken
     func cachedAccessTokens(preferredAccountID: String?) async -> GoogleAccessTokenSet
 }
 /// Never consulted: the fake engine needs no account.
@@ -22,7 +22,7 @@ final class LoginManager: LoginManaging {
     func signIn() async throws -> GoogleAccountSnapshot { fatalError() }
     func removeAccount(userID: String) -> GoogleAccountSnapshot { fatalError() }
     func setDefaultAccount(userID: String) -> GoogleAccountSnapshot { fatalError() }
-    func validAccessToken(for accountID: String?) async throws -> GoogleAccessToken { fatalError() }
+    func validAccessToken(for accountID: String) async throws -> GoogleAccessToken { fatalError() }
     func cachedAccessTokens(preferredAccountID: String?) async -> GoogleAccessTokenSet { fatalError() }
 }
 enum QueueStore {

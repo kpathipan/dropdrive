@@ -7,6 +7,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [6.28.1] - 2026-12-24
 
+### Fixed
 - Mac downloads: renew the Google sign-in while downloading, so folders and
   files that take longer than an hour no longer stop partway. A file paused for
   longer than that starts over instead of failing, and losing the connection

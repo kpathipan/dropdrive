@@ -828,8 +828,8 @@ func timedRequest(_ id: String, _ folder: URL, _ resumeID: UUID = UUID()) -> Dow
     DownloadRequest(driveLink: "x", itemID: id, destinationURL: folder, resourceKey: nil, accessAccountID: "account-1", resumeID: resumeID)
 }
 do {
-    let office = TokenOffice(life: 0.8)
-    tokenOffice = office; mediaDelay = 0.15; counter.reset()
+    let office = TokenOffice(life: 2)
+    tokenOffice = office; mediaDelay = 0.35; counter.reset()
     let folder = try await timedService(office).download(timedRequest("root", try freshFolder("timed-folder"))) { _ in }
     let files = descendants(of: folder, skipsHidden: true).filter { !$0.hasDirectoryPath }
     check("a folder outliving its token finishes", files.count, expectedFiles)
@@ -840,12 +840,12 @@ do {
 do {
     // Building each 8 MB chunk keeps the stub busy, so a request can wait a while
     // before its token is looked at; the slack has to cover that.
-    let office = TokenOffice(life: 1.2), began = Date()
+    let office = TokenOffice(life: 3), began = Date()
     tokenOffice = office; counter.reset()
     let url = try await timedService(office).download(timedRequest(bigID, try freshFolder("timed-big"))) { _ in }
     pass("a large file outliving its token is byte-identical", try Data(contentsOf: url) == contents(for: bigID, size: bigDeclaredSize))
     let took = Date().timeIntervalSince(began)
-    pass("large file outlived its first token", took > 1.2 && office.count >= 3, String(format: "%.1fs, %d tokens", took, office.count))
+    pass("large file outlived its first token", took > 3 && office.count >= 3, String(format: "%.1fs, %d tokens", took, office.count))
     check("large file never fell back to one slow stream", counter.count("media"), counter.count("range"))
 }
 tokenOffice = nil

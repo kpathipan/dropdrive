@@ -242,6 +242,7 @@ final class LoginManager: LoginManaging {
         accountID: String,
         persistSession: Bool = true
     ) async throws -> String {
+        let before = session.authState.lastTokenResponse?.accessToken
         let token: String = try await withCheckedThrowingContinuation { continuation in
             session.authState.performAction { accessToken, _, error in
                 if let error {
@@ -255,7 +256,9 @@ final class LoginManager: LoginManaging {
                 continuation.resume(returning: accessToken)
             }
         }
-        if persistSession { try? storeSession(session, accountID: accountID) }
+        // The Keychain library deletes the item before adding it back, so only
+        // save when there is something new; long downloads ask constantly.
+        if persistSession, token != before { try? storeSession(session, accountID: accountID) }
         return token
     }
 

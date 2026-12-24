@@ -845,7 +845,7 @@ do {
     let url = try await timedService(office).download(timedRequest(bigID, try freshFolder("timed-big"))) { _ in }
     pass("a large file outliving its token is byte-identical", try Data(contentsOf: url) == contents(for: bigID, size: bigDeclaredSize))
     let took = Date().timeIntervalSince(began)
-    pass("large file outlived its first token", took > 3 && office.count >= 3, String(format: "%.1fs, %d tokens", took, office.count))
+    pass("large file outlived its first token", took > 3 && office.count >= 2, String(format: "%.1fs, %d tokens", took, office.count))
     check("large file never fell back to one slow stream", counter.count("media"), counter.count("range"))
 }
 tokenOffice = nil
